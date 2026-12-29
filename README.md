@@ -1,18 +1,41 @@
-# MatLab-
-使用MatLab进行水下模糊图像、雾天模糊图像的复原，还有一个运动模糊图像复原的文件但是效果很烂，等后面有时间再改了
-文件说明：
-Final_work.mlapp是用MatLab的appdesigner写的一个程序，可以在这个界面选择使用哪种图像进行复原
-dynamic_test.m就是测试的那个效果巨差的运动模糊图像复原的代码
-water_test.m是水下图像复原的文件
-fog_work.m是雾天模糊图像复原的文件
-文件中的各种参数基本都有对应的注释
-用于测试水下图像复原效果的图片是：Fish_input.png和Diver_input.png
-用于测试雾天图像复原效果的图片是：city_input.png和cityscape_input.png
-用于运动模糊图像复原测试的图片是：ian1.png
-最后的那个报告是做这个项目的一些步骤，涉及到的公式以及过程中遇到的一些问题，最后一个运动模糊的部分没有参考意义，我做的时候有点蒙圈
+# MATLAB 图像复原实验
 
+从项目根目录运行。水下和雾天图像有独立的脚本入口，也可以用 App Designer 打开 `Final_work.mlapp`。运动模糊部分仍是实验，需要 Image Processing Toolbox。本次改动只涉及脚本，图形界面保留原样。
 
-关于water_test.m中用到的两个滤波器：
+| 场景 | 示例调用 | 另一张样例 |
+| --- | --- | --- |
+| 水下 | `water_test('Fish_input.png')` | `Diver_input.png` |
+| 雾天 | `fog_work('city_input.png')` | `cityscape_input.png` |
+| 运动模糊 | `dynamic_test('ian1.jpg')` | 可使用自己的灰度或 RGB 图像 |
+
+## 运动模糊实验
+
+下面的示例固定随机种子，返回复原图与实际用于维纳反卷积的模糊核。第二个参数设为 `false` 可关闭自动绘图。输入图像的宽、高均需至少 15 像素。
+
+```matlab
+rng(7);
+[restored, kernel] = dynamic_test('ian1.jpg', false);
+figure;
+subplot(1, 3, 1); imshow('ian1.jpg'); title('输入');
+subplot(1, 3, 2); imshow(restored); title('复原');
+subplot(1, 3, 3); imshow(kernel, []); title('实际使用的模糊核');
+```
+
+旧实现对同样大小的两幅图使用 `conv2(..., 'valid')`，输出只有一个位置，这会把同一个值加到整个核上。`motion_kernel_gradient.m` 改为用零填充互相关分别求各个位置的更新量，并按通道累加。核保持非负，权重和为 1。
+
+这项修正解决了更新量的空间维度问题。初始估计仍用模糊图自身的梯度拟合，可能偏向中心脉冲核。最终结果还依赖噪声参数、输入图像和随机种子。建议同时检查复原图中的边缘、噪点与核形状。原图像处理报告中的运动模糊部分仅保留作历史记录。
+
+## 回归测试
+
+```matlab
+results = runtests('test_motion_kernel.m');
+assert(all([results.Passed]));
+```
+
+测试包含数值差分、单点偏移、输入尺寸检查，以及灰度和 RGB 合成图的无窗口运行。合成图测试只检查返回尺寸、有限值和核归一化，不评价实际清晰度。
+
+## 水下图像中的两个滤波器
+
 guided_filter滤波器是用于实现引导滤波的滤波器，基于局部线性模型的边缘保持平滑，主要用于消除噪声、增强细节，同时保持边缘的清晰度
 输入参数：
 I：引导图像（应为彩色RGB图像）

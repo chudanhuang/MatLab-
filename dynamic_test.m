@@ -1,14 +1,20 @@
-function restored_image = dynamic_test(image_path)
+function [restored_image, mu_K] = dynamic_test(image_path, show_result)
+    if nargin < 2
+        show_result = true;
+    end
     % 读取图像并进行预处理
     I = imread(image_path);
-    B = double(I) / 255;  % 归一化到 [0, 1] 范围
+    B = im2double(I);
+    if min(size(B, 1), size(B, 2)) < 15
+        error('dynamic_test:SmallImage', '输入的宽和高都需要至少 15 个像素。');
+    end
 
     % 逆伽马校正
     gamma = 2.2;
     B_corrected = B .^ (1 / gamma);
 
     % 计算图像梯度
-    [Gx, Gy] = gradient(B_corrected);
+    [Gx, Gy] = image_gradients(B_corrected);
 
     % 模糊核估计参数
     num_scales = 5;
@@ -23,15 +29,10 @@ function restored_image = dynamic_test(image_path)
         B_scaled = imresize(B_corrected, scale_factor, 'bilinear');
 
         % 计算缩放后图像的梯度
-        [Gx_s, Gy_s] = gradient(B_scaled);
+        [Gx_s, Gy_s] = image_gradients(B_scaled);
 
         % 模糊核估计
         K = inferKernel(Gx_s, Gy_s, K, num_iterations);
-
-        % 在下一尺度上更新模糊核的大小
-        if scale > 1
-            K = imresize(K, [kernel_size, kernel_size], 'bilinear');
-        end
     end
     % 初始化变分贝叶斯推理的参数
     Lx = Gx;  % 潜在图像的x方向梯度
@@ -75,7 +76,7 @@ function restored_image = dynamic_test(image_path)
         grad_sigma_Ly = max(min(grad_sigma_Ly, clip_threshold), -clip_threshold);
 
         % 更新变分分布的参数
-        mu_K = mu_K + learning_rate * grad_mu_K;
+        mu_K = normalize_kernel(mu_K + learning_rate * grad_mu_K);
         sigma_K = sigma_K + learning_rate * grad_sigma_K;
         mu_Lx = mu_Lx + learning_rate * grad_mu_Lx;
         sigma_Lx = sigma_Lx + learning_rate * grad_sigma_Lx;
@@ -91,30 +92,25 @@ function restored_image = dynamic_test(image_path)
     % 反卷积使用估计的模糊核
     NSR = 0.1;  % 噪声功率与信号功率的比率
 
-    % 确保模糊核 mu_K 是有限的
-    if any(~isfinite(mu_K(:)))
-        error('模糊核 mu_K 包含无效值。');
-    end
-
-    % 归一化模糊核
-    mu_K = mu_K / sum(mu_K(:));
-    % RGB通道分别处理
+    % 所有通道共享同一个经过归一化的核。
     L_rgb = zeros(size(B_corrected));
-    for channel = 1:3
+    for channel = 1:size(B_corrected, 3)
         L_rgb(:, :, channel) = deconvwnr(double(B_corrected(:, :, channel)), mu_K, NSR);
     end
 
     % 返回复原后的图像
     restored_image = L_rgb;
 
-    % 显示结果（可选）
+    if ~show_result
+        return;
+    end
     figure;
     subplot(1, 2, 1);
     imshow(uint8(L_rgb * 255));
     title('修复的图像');
     
     subplot(1, 2, 2);
-    imshow(K);
+    imshow(mu_K, []);
     title('模糊核');
 end
 
@@ -147,24 +143,10 @@ function K = inferKernel(Gx_s, Gy_s, K, num_iterations)
         error_x = Gx_s - B_hat_x;
         error_y = Gy_s - B_hat_y;
         
-        % 计算梯度
-        grad_K_x = zeros(size(K));
-        grad_K_y = zeros(size(K));
-        if size(Gx_s, 3) > 1
-            for channel = 1:size(Gx_s, 3)
-                                grad_K_x = grad_K_x + conv2(rot90(error_x(:, :, channel), 2), Gx_s(:, :, channel), 'valid');
-                grad_K_y = grad_K_y + conv2(rot90(error_y(:, :, channel), 2), Gy_s(:, :, channel), 'valid');
-            end
-        else
-            grad_K_x = conv2(rot90(error_x, 2), Gx_s, 'valid');
-            grad_K_y = conv2(rot90(error_y, 2), Gy_s, 'valid');
-        end
-        
-        % 更新模糊核
-        K = K + learning_rate * (grad_K_x + grad_K_y);
-        
-        % 归一化模糊核
-        K = K / sum(K(:));
+        % 核的每个位置对应不同的空间偏移，不能把同一个标量加到所有位置。
+        grad_K_x = motion_kernel_gradient(Gx_s, error_x, size(K));
+        grad_K_y = motion_kernel_gradient(Gy_s, error_y, size(K));
+        K = normalize_kernel(K + learning_rate * (grad_K_x + grad_K_y));
     end
 end
 
@@ -186,17 +168,7 @@ function [grad_mu, grad_sigma] = compute_gradients_K(K_sample, B_corrected, Lx_s
     
     error = B_corrected - (B_hat_x + B_hat_y);
     
-    grad_mu = zeros(size(K_sample));
-    if size(B_corrected, 3) > 1
-        for channel = 1:size(B_corrected, 3)
-            grad_mu = grad_mu + conv2(rot90(Lx_sample(:, :, channel), 2), error(:, :, channel), 'valid');
-            grad_mu = grad_mu + conv2(rot90(Ly_sample(:, :, channel), 2), error(:, :, channel), 'valid');
-        end
-    else
-        grad_mu = conv2(rot90(Lx_sample, 2), error, 'valid');
-        grad_mu = grad_mu + conv2(rot90(Ly_sample, 2), error, 'valid');
-    end
-    
+    grad_mu = motion_kernel_gradient(Lx_sample + Ly_sample, error, size(K_sample));
     grad_sigma = grad_mu .* K_sample;
 end
 
@@ -232,8 +204,8 @@ end
 % 计算总变差正则化的函数
 function tv = total_variation(x)
     % 计算图像的总变差
-    [dx, dy] = gradient(x);
-    tv = sum(sum(sqrt(dx.^2 + dy.^2)));
+    [dx, dy] = image_gradients(x);
+    tv = sum(hypot(dx(:), dy(:)));
 end
 
 % 计算总变差正则化梯度的函数
@@ -254,5 +226,22 @@ function grad_tv = grad_total_variation(x)
     end
 end
 
+function [dx, dy] = image_gradients(image)
+    dx = zeros(size(image));
+    dy = zeros(size(image));
+    for channel = 1:size(image, 3)
+        [dx(:, :, channel), dy(:, :, channel)] = gradient(image(:, :, channel));
+    end
+end
 
-
+function K = normalize_kernel(K)
+    if any(~isfinite(K(:)))
+        error('dynamic_test:InvalidKernel', '模糊核包含非有限值。');
+    end
+    K = max(K, 0);
+    mass = sum(K(:));
+    if mass <= eps || ~isfinite(mass)
+        error('dynamic_test:InvalidKernel', '模糊核无法归一化。');
+    end
+    K = K / mass;
+end
